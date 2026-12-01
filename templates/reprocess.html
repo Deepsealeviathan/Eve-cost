@@ -292,6 +292,7 @@
             .detail-box { grid-template-columns: 1fr; padding: 14px; }
             .detail-box { overflow-x: auto; }
         }
+        .more-bar { display: flex; justify-content: center; align-items: center; padding: 10px 0 2px; }
     </style>
 </head>
 <body>
@@ -308,24 +309,24 @@
     <header class="hero">
         <h1>♻️ 垃圾回收化矿</h1>
         <p class="desc">
-            收录全部 <strong>衍生等级 1~4 的 T1 衍生装备</strong> 与 <strong>所有 T1 弹药</strong>,
+            收录 <strong>装备 / 弹药 / 舰船 / 常用物品 / 无人机</strong> 等全部可化矿物品(6000+ 种),
             按最高 <strong>55%</strong> 化矿率计算每份产出。材料数量取自官方 SDE,行情来自网易 ESI 吉他 4-4。
-            <span class="warn">利润按“最低卖单买入物品、最高买单即时卖出矿物”估算,未扣交易税与设施税。</span>
+            <span class="warn">利润按“最低卖单买入物品、最高买单即时卖出化矿产物”估算,未扣交易税与设施税。</span>
         </p>
     </header>
 
     <section class="batch-card">
         <div class="batch-head">
             <h2>📋 批量粘贴解析</h2>
-            <span class="hint">每行一个物品,直接粘贴“物品名 + 数量”后点击解析;按当前化矿率汇总矿物和收益。</span>
+            <span class="hint">每行一个物品,支持游戏内「复制物品」的整行格式,也支持“物品名 数量”;解析后按当前化矿率汇总产物与收益。</span>
         </div>
         <div class="batch-grid">
             <div>
-                <textarea id="batch-input" spellcheck="false" placeholder="小型F-S9覆盖式紧凑型护盾扩展装置 292&#10;大型F-S9覆盖式紧凑型护盾扩展装置 333"></textarea>
+                <textarea id="batch-input" spellcheck="false" placeholder="425mm碳化物磁轨炮 I 61 混合武器 大型 高能量 1,220 m3 47,020,296.94 星币&#10;金属碎片 140 常用物品 1.40 m3 308,645.40 星币"></textarea>
                 <div class="batch-actions">
                     <button type="button" class="btn btn-primary" id="batch-parse">解析并计算</button>
                     <button type="button" class="btn btn-ghost" id="batch-clear">清空</button>
-                    <span class="batch-hint">支持:物品名 数量 / 数量 物品名 / 数量 x 物品名;数量可带千分位</span>
+                    <span class="batch-hint">支持:游戏物品栏整行 / 物品名 数量 / 数量 物品名 / 数量 x 物品名;数量可带千分位</span>
                 </div>
             </div>
             <div class="batch-result" id="batch-result">
@@ -346,8 +347,6 @@
             <label for="kind-select">类型</label>
             <select id="kind-select">
                 <option value="">全部</option>
-                <option value="equipment">衍生装备</option>
-                <option value="ammo">T1 弹药</option>
             </select>
         </div>
         <div class="field">
@@ -382,6 +381,7 @@
                 </tbody>
             </table>
         </div>
+        <div class="more-bar" id="more-bar"></div>
     </section>
 </div>
 
@@ -404,8 +404,10 @@
         group: '',
         rate: 55,
         sortKey: 'profit',
-        sortDir: 'desc'
+        sortDir: 'desc',
+        limit: 300
     };
+    const PAGE_SIZE = 300;
     const TEXT_KEYS = { name: true, group: true };
 
     const $ = id => document.getElementById(id);
@@ -477,7 +479,7 @@
             name: item.name,
             group: item.group,
             kind: item.kind,
-            meta: item.kind === 'ammo' ? 'T1' : ('衍生 ' + (item.meta_level || 0)),
+            meta: (item.meta_level || 0) > 0 ? ('衍生 ' + item.meta_level) : '—',
             metaLevel: item.meta_level || 0,
             portion: portion,
             buy_max: item.buy_max || 0,
@@ -504,9 +506,20 @@
             .toLowerCase();
     }
 
+    // 名称 -> 物品;另按首字符分桶并按长度降序,供“整行很长”的粘贴格式做最长前缀匹配
+    let namesByFirst = new Map();
+
     function buildItemIndex() {
         itemByName = new Map();
-        (data.items || []).forEach(item => itemByName.set(normalizeName(item.name), item));
+        namesByFirst = new Map();
+        (data.items || []).forEach(item => {
+            const key = normalizeName(item.name);
+            itemByName.set(key, item);
+            const first = key.charAt(0);
+            if (!namesByFirst.has(first)) namesByFirst.set(first, []);
+            namesByFirst.get(first).push(key);
+        });
+        namesByFirst.forEach(list => list.sort((a, b) => b.length - a.length));
     }
 
     function findItem(rawName) {
@@ -528,7 +541,7 @@
                 };
             }
         }
-        return { item: null, reason: '化矿清单中未找到' };
+        return { item: null, reason: '不在化矿清单(该物品无可回收材料或未收录)' };
     }
 
     function parseQuantity(value) {
@@ -536,33 +549,80 @@
         return Number.isFinite(n) && n > 0 ? n : null;
     }
 
+    // 游戏内「复制物品」的整行格式:名称 数量 分组 [尺寸] [体积 m3] [金额 星币]
+    // 先剥掉尾部金额与体积,再用已知物品名做最长前缀匹配,其后第一个数字即数量;
+    // 名称不在清单里时按“最后一个独立数字”切分,仍能给出名称与数量(再由调用方提示未收录)
+    function parseInventoryLine(line) {
+        const hasPrice = /[\d.,]+\s*星币\s*$/i.test(line);
+        const hasVolume = /[\d.,]+\s*m3\s*$/i.test(line);
+        const s = line
+            .replace(/\s*[\d.,]+\s*星币\s*$/i, '')
+            .replace(/\s*[\d.,]+\s*m3\s*$/i, '')
+            .trim();
+        const norm = normalizeName(s);
+        if (!norm) return null;
+        const bucket = namesByFirst.get(norm.charAt(0)) || [];
+        for (const name of bucket) {
+            if (name === norm) return { name: name, qty: 1 };
+            if (norm.indexOf(name + ' ') !== 0) continue;
+            const m = norm.slice(name.length + 1).match(/^([\d][\d,]*)(?:\s|$)/);
+            if (!m) continue;
+            const qty = parseQuantity(m[1]);
+            if (qty !== null) return { name: name, qty: qty };
+        }
+        if (hasPrice || hasVolume) {
+            // 兜底:贪婪匹配到最后一个独立数字,前为名称、后为分组/尺寸
+            const m = norm.match(/^(.*)\s+([\d][\d,]*)(?:\s+.*)?$/);
+            if (m && normalizeName(m[1])) {
+                const qty = parseQuantity(m[2]);
+                if (qty !== null) return { name: m[1], qty: qty };
+            }
+        }
+        return null;
+    }
+
     function parseBatchLine(raw) {
-        let line = String(raw == null ? '' : raw)
+        const line = String(raw == null ? '' : raw)
             .replace(/\u3000/g, ' ')
             .trim()
             .replace(/^[-*•·]\s*/, '');
         if (!line) return null;
 
-        // 物品名 数量 / 物品名 x 数量 / 物品名 292个
+        // 1) 游戏物品栏整行 / 名称 数量
+        const inv = parseInventoryLine(line);
+        if (inv) return inv;
+
+        // 2) 名称 x 数量 / 名称 292个(行尾是数量)
         let m = line.match(/^(.*?)\s+(?:[x×*]\s*)?([\d][\d,]*)\s*(?:个|件|发|枚|包|瓶)?$/i);
         if (m && normalizeName(m[1])) {
             const qty = parseQuantity(m[2]);
             if (qty !== null) return { name: m[1], qty: qty };
         }
 
-        // 数量 物品名 / 数量 x 物品名
-        m = line.match(/^([\d][\d,]*)\s*(?:[x×*]\s*)?(.+?)\s*(?:个|件|发|枚|包|瓶)?$/i);
+        // 3) 数量 名称(数字后必须有空白/量词,避免把「425mm…」的 425 当成数量)
+        m = line.match(/^([\d][\d,]*)\s+(?:[x×*]\s*)?(.+)$/);
+        if (m && normalizeName(m[2])) {
+            const qty = parseQuantity(m[1]);
+            if (qty !== null) return { name: m[2], qty: qty };
+        }
+        m = line.match(/^([\d][\d,]*)\s*(?:个|件|发|枚|包|瓶)\s*(.+)$/);
         if (m && normalizeName(m[2])) {
             const qty = parseQuantity(m[1]);
             if (qty !== null) return { name: m[2], qty: qty };
         }
 
-        // 无空格:物品名292,按已知物品名最长前缀匹配
+        // 4) 无空格:数量紧贴名称(292物品名),名称必须与清单完全一致,避免把「425mm…」的 425 当数量
         const normalizedLine = normalizeName(line);
-        const candidates = Array.from(itemByName.keys())
-            .filter(name => normalizedLine.startsWith(name))
-            .sort((a, b) => b.length - a.length);
-        for (const name of candidates) {
+        const stuck = normalizedLine.match(/^([\d][\d,]*)(\D.*)$/);
+        if (stuck && itemByName.has(stuck[2])) {
+            const qty = parseQuantity(stuck[1]);
+            if (qty !== null) return { name: stuck[2], qty: qty };
+        }
+
+        // 5) 无空格:物品名292,按已知物品名最长前缀匹配
+        const bucket = namesByFirst.get(normalizedLine.charAt(0)) || [];
+        for (const name of bucket) {
+            if (normalizedLine.indexOf(name) !== 0) continue;
             const rest = normalizedLine.slice(name.length).replace(/^[x×*]\s*/, '');
             const qty = parseQuantity(rest);
             if (qty !== null) return { name: name, qty: qty };
@@ -610,7 +670,7 @@
         const box = $('batch-result');
         if (!batchEntries.length && !batchUnmatched.length) {
             box.innerHTML = '<div class="batch-empty">粘贴物品清单后点击「解析并计算」<br>' +
-                '将自动匹配化矿清单、按 <b>' + state.rate + '%</b> 化矿率汇总矿物产出与价值。</div>';
+                '将自动匹配化矿清单、按 <b>' + state.rate + '%</b> 化矿率汇总产物与价值。</div>';
             return;
         }
 
@@ -690,17 +750,32 @@
                 '<div class="batch-stat"><span class="k">有效化矿</span><span class="v">' + fmtInt(effectiveQty) + ' 个</span></div>' +
                 '<div class="batch-stat"><span class="k">不足一份余量</span><span class="v">' + fmtInt(remainderQty) + ' 个</span></div>' +
                 '<div class="batch-stat"><span class="k">买入成本(最低卖单)</span><span class="v">' + fmt(totalCost) + '</span></div>' +
-                '<div class="batch-stat"><span class="k">矿物价值(最高买单)</span><span class="v">' + fmt(totalOutputBuy) + '</span></div>' +
+                '<div class="batch-stat"><span class="k">产物价值(最高买单)</span><span class="v">' + fmt(totalOutputBuy) + '</span></div>' +
                 '<div class="batch-stat"><span class="k">利润 / 利润率</span><span class="v ' + propClass(profit) + '">' +
                     (profit === null ? '-' : fmt(profit) + ' / ' + fmt(margin) + '%') + '</span></div>' +
             '</div>' +
-            '<div class="batch-subtitle">矿物产出汇总(' + state.rate + '% 化矿率)</div>' +
+            '<div class="batch-subtitle">化矿产物汇总(' + state.rate + '% 化矿率)</div>' +
             '<div class="batch-minerals"><table>' +
-                '<thead><tr><th>矿物</th><th>总产出</th><th>最高买单</th><th>最低卖单</th><th>价值(买单)</th><th>价值(卖单)</th></tr></thead>' +
+                '<thead><tr><th>产物</th><th>总产出</th><th>最高买单</th><th>最低卖单</th><th>价值(买单)</th><th>价值(卖单)</th></tr></thead>' +
                 '<tbody>' + mineralRows + '</tbody>' +
             '</table></div>' +
             '<div class="matched-line">已匹配:' + matchedText + '</div>' +
             unmatchedHtml;
+    }
+
+    function rebuildKindOptions() {
+        const order = ['装备', '弹药', '舰船', '常用物品', '无人机', '建筑装备', '可部署物品', '子系统', '铁骑舰载机'];
+        const kinds = Array.from(new Set((data.items || []).map(it => it.kind || '其他')));
+        kinds.sort((a, b) => {
+            const ia = order.indexOf(a), ib = order.indexOf(b);
+            return ((ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib)) || a.localeCompare(b, 'zh');
+        });
+        const current = state.kind;
+        $('kind-select').innerHTML = '<option value="">全部</option>' +
+            kinds.map(k => '<option value="' + escapeHtml(k) + '">' + escapeHtml(k) +
+                '(' + (data.items || []).filter(it => (it.kind || '其他') === k).length + ')</option>').join('');
+        if (kinds.indexOf(current) !== -1) $('kind-select').value = current;
+        else state.kind = '';
     }
 
     function rebuildGroupOptions() {
@@ -732,7 +807,7 @@
         const isText = !!TEXT_KEYS[key];
         const value = r => {
             let v = r[key];
-            if (key === 'meta') v = r.kind === 'ammo' ? -1 : r.metaLevel;
+            if (key === 'meta') v = r.metaLevel;
             if (isText) return String(v || '');
             return (v === null || v === undefined || isNaN(v)) ? -Infinity : v;
         };
@@ -813,12 +888,12 @@
         let costHtml, outputHtml, profitHtml, marginHtml;
         if (!(r.cost > 0)) {
             costHtml = '<td class="no-quote">无卖单</td>';
-            outputHtml = '<td>' + (r.outputBuy > 0 ? fmt(r.outputBuy) : '<span class="no-quote">缺矿物价</span>') + '</td>';
+            outputHtml = '<td>' + (r.outputBuy > 0 ? fmt(r.outputBuy) : '<span class="no-quote">缺产物价</span>') + '</td>';
             profitHtml = '<td class="zero">-</td>';
             marginHtml = '<td class="zero">-</td>';
         } else if (r.outputBuy <= 0) {
             costHtml = '<td>' + fmt(r.cost) + '</td>';
-            outputHtml = '<td class="no-quote">缺矿物价</td>';
+            outputHtml = '<td class="no-quote">缺产物价</td>';
             profitHtml = '<td class="zero">-</td>';
             marginHtml = '<td class="zero">-</td>';
         } else {
@@ -828,9 +903,8 @@
             marginHtml = '<td class="' + propClass(r.profit) + '">' + fmt(r.margin) + '%</td>';
         }
 
-        const badge = r.kind === 'ammo'
-            ? '<span class="badge ammo">T1 弹药</span>'
-            : '<span class="badge equipment">' + escapeHtml(r.meta) + '</span>';
+        const badge = '<span class="badge ' + (r.kind === '弹药' ? 'ammo' : 'equipment') + '">' +
+            escapeHtml(r.kind || '其他') + '</span>';
 
         let html = '<tr class="item-row' + (expandedId === r.id ? ' expanded' : '') + '" data-id="' + r.id + '">' +
             '<td><span class="item-name">' + escapeHtml(r.name) + '</span>' + badge + '</td>' +
@@ -843,9 +917,15 @@
         return html;
     }
 
+    // 行数据只随化矿率变化:缓存结果,搜索 / 排序 / 翻页时不重复计算 6000+ 条
+    let rowsRate = null;
+
     function render() {
         if (!data) return;
-        rows = (data.items || []).map(computeRow);
+        if (rowsRate !== state.rate) {
+            rows = (data.items || []).map(computeRow);
+            rowsRate = state.rate;
+        }
         renderHeaders();
 
         const visible = filteredRows();
@@ -859,23 +939,47 @@
         const tbody = $('table-body');
         if (sorted.length === 0) {
             tbody.innerHTML = '<tr><td colspan="8" class="empty-row">没有匹配的物品</td></tr>';
+            renderMoreBar(0, 0);
             return;
         }
-        tbody.innerHTML = sorted.map(buildRow).join('');
+        const shown = Math.min(state.limit, sorted.length);
+        tbody.innerHTML = sorted.slice(0, shown).map(buildRow).join('');
+        renderMoreBar(sorted.length, shown);
+    }
+
+    // 列表很长时只渲染前 N 条,避免一次插入数千行拖慢页面
+    function renderMoreBar(total, shown) {
+        const bar = $('more-bar');
+        if (!bar) return;
+        if (total > shown) {
+            bar.innerHTML = '<button type="button" class="btn btn-ghost" id="more-btn">显示更多(' +
+                shown + ' / ' + total + ')</button>';
+            $('more-btn').onclick = function () {
+                state.limit += PAGE_SIZE;
+                render();
+            };
+        } else {
+            bar.innerHTML = total > PAGE_SIZE
+                ? '<span class="batch-hint">已显示全部 ' + total + ' 条</span>'
+                : '';
+        }
     }
 
     function bindEvents() {
         $('search').addEventListener('input', e => {
             state.search = e.target.value;
+            state.limit = PAGE_SIZE;
             render();
         });
         $('kind-select').addEventListener('change', e => {
             state.kind = e.target.value;
+            state.limit = PAGE_SIZE;
             rebuildGroupOptions();
             render();
         });
         $('group-select').addEventListener('change', e => {
             state.group = e.target.value;
+            state.limit = PAGE_SIZE;
             render();
         });
         $('rate').addEventListener('input', e => {
@@ -948,6 +1052,7 @@
             if (!json.success) throw new Error(json.error || '化矿数据加载失败');
             data = json.data;
             buildItemIndex();
+            rebuildKindOptions();
             rebuildGroupOptions();
             bindEvents();
             render();

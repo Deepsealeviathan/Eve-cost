@@ -3,6 +3,7 @@
 import os
 import json
 import csv
+import gzip
 import logging
 import sys
 import time
@@ -90,6 +91,29 @@ def _api_error(e, hint='服务器开小差了,请稍后重试'):
     """
     log.exception('[接口异常] %s', request.path)
     return jsonify({'success': False, 'error': hint})
+
+
+# 大 JSON 接口(/catalog、/recipes、/api/reprocess)按需 gzip:
+# 化矿清单收录 6000+ 物品,未压缩约 2MB,压缩后约 150KB;浏览器与 curl 都自动协商。
+# 只处理 JSON、只处理 200、且客户端声明支持 gzip 的响应,其余原样返回。
+@app.after_request
+def _gzip_json(resp):
+    if resp.status_code != 200 or resp.direct_passthrough:
+        return resp
+    if resp.headers.get('Content-Encoding'):
+        return resp
+    if 'gzip' not in request.headers.get('Accept-Encoding', '').lower():
+        return resp
+    if not (resp.headers.get('Content-Type') or '').startswith('application/json'):
+        return resp
+    data = resp.get_data()
+    if len(data) < 4096:
+        return resp
+    resp.set_data(gzip.compress(data, 6))
+    resp.headers['Content-Encoding'] = 'gzip'
+    resp.headers['Vary'] = 'Accept-Encoding'
+    resp.headers.pop('ETag', None)
+    return resp
 
 
 # ================== 管理员登录态 ==================
